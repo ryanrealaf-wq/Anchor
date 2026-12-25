@@ -130,12 +130,31 @@ class GeminiClient(private val settings: SecureSettings) {
         }
     }
 
-    data class Grounded(val text: String, val sources: List<Pair<String, String>>)
+    data class GroundedResult(
+        val result: Result,
+        val sources: List<Pair<String, String>>,
+        val searchQueries: List<String> = emptyList()
+    )
 
     /** Targeted deep research: Gemini with Google Search grounding.
-     *  Returns the brief plus the actual web sources it grounded on. */
-    suspend fun generateGrounded(system: String, prompt: String): Pair<Result, List<Pair<String, String>>> {
-        val key = settings.apiKey() ?: return Result.NoKey to emptyList()
+     *  Returns the brief plus the actual web sources and search queries it grounded on. */
+    suspend fun generateGrounded(
+        system: String,
+        prompt: String,
+        temperature: Double = 0.3,
+        maxOutputTokens: Int = 8192
+    ): Pair<Result, List<Pair<String, String>>> {
+        val rich = generateGroundedRich(system, prompt, temperature, maxOutputTokens)
+        return rich.result to rich.sources
+    }
+
+    suspend fun generateGroundedRich(
+        system: String,
+        prompt: String,
+        temperature: Double = 0.3,
+        maxOutputTokens: Int = 8192
+    ): GroundedResult {
+        val key = settings.apiKey() ?: return GroundedResult(Result.NoKey, emptyList())
         return withContext(Dispatchers.IO) {
             try {
                 val url = URL(
@@ -148,7 +167,10 @@ class GeminiClient(private val settings: SecureSettings) {
                         mapOf("role" to "user", "parts" to listOf(mapOf("text" to prompt)))
                     ),
                     "tools" to listOf(mapOf("google_search" to emptyMap<String, Any>())),
-                    "generationConfig" to mapOf("temperature" to 0.3)
+                    "generationConfig" to mapOf(
+                        "temperature" to temperature,
+                        "maxOutputTokens" to maxOutputTokens
+                    )
                 )
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
@@ -163,22 +185,33 @@ class GeminiClient(private val settings: SecureSettings) {
                 val responseText = (if (code in 200..299) conn.inputStream else conn.errorStream)
                     ?.bufferedReader()?.readText() ?: ""
                 if (code !in 200..299) {
-                    return@withContext Result.Error("Gemini HTTP $code: ${responseText.take(300)}") to emptyList()
+                    return@withContext GroundedResult(
+                        Result.Error("Gemini HTTP $code: ${responseText.take(300)}"),
+                        emptyList()
+                    )
                 }
                 val root = Json.parseObject(responseText)
                 val candidate = root["candidates"].asList().firstOrNull().asMap()
                 val parts = candidate["content"].asMap()["parts"].asList()
                 val text = parts.joinToString("") { it.asMap()["text"].asString() }
-                val chunks = candidate["groundingMetadata"].asMap()["groundingChunks"].asList()
+                val grounding = candidate["groundingMetadata"].asMap()
+                val chunks = grounding["groundingChunks"].asList()
                 val sources = chunks.mapNotNull { chunk ->
                     val web = chunk.asMap()["web"].asMap()
                     val uri = web["uri"].asString()
                     if (uri.isBlank()) null else web["title"].asString().ifBlank { uri } to uri
                 }.distinctBy { it.second }
-                if (text.isBlank()) Result.Error("Gemini returned an empty research brief") to sources
-                else Result.Ok(text) to sources
+                val queries = grounding["webSearchQueries"].asList()
+                    .map { it.asString().trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                if (text.isBlank()) {
+                    GroundedResult(Result.Error("Gemini returned an empty research brief"), sources, queries)
+                } else {
+                    GroundedResult(Result.Ok(text), sources, queries)
+                }
             } catch (e: Exception) {
-                Result.Error("Research request failed: ${e.message}") to emptyList()
+                GroundedResult(Result.Error("Research request failed: ${e.message}"), emptyList())
             }
         }
     }

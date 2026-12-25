@@ -2,13 +2,16 @@ package com.jose.anchorstudio
 
 import com.jose.anchorstudio.data.Block
 import com.jose.anchorstudio.data.NodeEntity
+import com.jose.anchorstudio.data.RelationshipEntity
 import com.jose.anchorstudio.data.blocksFromJson
 import com.jose.anchorstudio.data.blocksToJson
 import com.jose.anchorstudio.domain.Assist
 import com.jose.anchorstudio.domain.CourseKnowledge
+import com.jose.anchorstudio.domain.DeepResearch
 import com.jose.anchorstudio.domain.ExportImport
 import com.jose.anchorstudio.domain.Json
 import com.jose.anchorstudio.domain.Lint
+import com.jose.anchorstudio.domain.ResearchMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -140,5 +143,62 @@ class AnchorStudioTest {
         )
         assertEquals("W3.2", ExportImport.displayNumber(sections[1], sections))
         assertEquals("M3.1", ExportImport.displayNumber(sections[2], sections))
+    }
+
+    @Test
+    fun deepResearchScopeAndContextIncludeNeighbors() {
+        val nodes = listOf(
+            node("W3", "PART1", 1, "chapter", "Week 3 — Pocket", "Core timing overview."),
+            node("W3.1", "W3", 2, "section", "3.1 Layback", "Layback +30 to +80 ms."),
+            node("M10", "PART2", 3, "chapter", "Chapter 10 — Microtiming", "Acoustic pocket mechanics."),
+            node("APP-E", "PART3", 4, "chapter", "Appendix E — Lineage", "Historical producers.")
+        )
+        val rels = listOf(RelationshipEntity("W3.1", "M10", "refs"))
+
+        val matched = DeepResearch.matchingNodes(nodes, "W3, APP-E")
+        assertEquals(listOf("W3", "W3.1", "APP-E"), matched.map { it.id })
+
+        val ctx = DeepResearch.buildScopeContext(nodes, rels, "W3.1")
+        assertTrue(ctx.contains("[W3.1] 3.1 Layback"))
+        assertTrue(ctx.contains("CONNECTED NEIGHBORS"))
+        assertTrue(ctx.contains("[M10] Chapter 10"))
+        assertTrue(ctx.contains("FULL BOOK OUTLINE"))
+    }
+
+    @Test
+    fun deepResearchExtractsNodeTargetAndFindings() {
+        val nodes = listOf(
+            node("W3.1", "W3", 1, "section", "3.1 Layback", "Original text."),
+            node("M5.4", "M5", 2, "section", "5.4 Hyperrhyme", "Original text.")
+        )
+        val brief = """
+            ## EXECUTIVE EXPANSION THESIS
+            Deepen lineage and worked drills.
+
+            ## WHAT TO CHANGE
+            - [M5.4] (X1) Add multi-bar transfer drill — adds progressive stress-marked practice with answer key.
+            - [W3.1] (X3) Credit early pocket pioneers — include primary studio interview citations.
+        """.trimIndent()
+
+        assertEquals("M5.4", DeepResearch.extractPrimaryNodeId(brief, "W3", nodes, null))
+
+        val findings = DeepResearch.extractFindings(
+            briefText = brief,
+            scope = "W3",
+            nodes = nodes,
+            sourcesText = "Interview — https://example.com/interview",
+            fallbackId = null
+        )
+        assertEquals(2, findings.size)
+        assertEquals("M5.4", findings[0].nodeId)
+        assertEquals("X1", findings[0].code)
+        assertEquals("Minor", findings[0].severity)
+        assertEquals("W3.1", findings[1].nodeId)
+        assertEquals("X3", findings[1].code)
+        assertEquals("Major", findings[1].severity)
+        assertTrue(findings[0].suggestedFix.contains("https://example.com/interview"))
+        assertEquals(ResearchMode.EXPANSION, ResearchMode.fromKey("expansion"))
+        assertEquals(ResearchMode.DEEP, ResearchMode.fromKey("deep"))
+        assertEquals(ResearchMode.TARGETED, ResearchMode.fromKey("targeted"))
     }
 }

@@ -1,9 +1,16 @@
 package com.jose.anchorstudio.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -12,8 +19,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -26,11 +37,17 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jose.anchorstudio.data.NodeEntity
+import com.jose.anchorstudio.domain.DeepResearch
+import com.jose.anchorstudio.domain.ResearchFocus
+import com.jose.anchorstudio.domain.ResearchMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -406,12 +423,20 @@ fun SettingsScreen(state: AppState) {
 }
 
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ResearchScreen(state: AppState) {
+    val context = LocalContext.current
     var scopeText by remember { mutableStateOf("") }
     var question by remember { mutableStateOf("") }
-    var deep by remember { mutableStateOf(true) }
+    var mode by remember { mutableStateOf(ResearchMode.EXPANSION) }
+    var focus by remember { mutableStateOf(ResearchFocus.ALL) }
     var expandedId by remember { mutableStateOf<String?>(null) }
+
+    val matchedCount = remember(state.nodes, scopeText) {
+        DeepResearch.matchingNodes(state.nodes, scopeText).size
+    }
+    val progress = state.researchProgress
 
     LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 16.dp),
@@ -419,83 +444,273 @@ fun ResearchScreen(state: AppState) {
     ) {
         item {
             Spacer(Modifier.height(8.dp))
-            Text("Targeted Deep Research", style = MaterialTheme.typography.headlineSmall,
+            Text("Deep Research", style = MaterialTheme.typography.headlineSmall,
                 color = OffWhite, fontWeight = FontWeight.Bold)
-            Text("Search-grounded research aimed at a scope of the book. " +
-                "Targeted runs one grounded pass; Deep runs survey, adversarial verify, " +
-                "then synthesis. Briefs save here with their sources and can be sent to Review.",
-                color = Muted, fontSize = 13.sp)
+            Text("Search-grounded, graph-aware research built for expansion and depth. " +
+                "Expansion mode maps frontiers, investigates primary sources & lineage, " +
+                "builds worked craft extensions, stress-tests claims, and outputs a node-level blueprint.",
+                color = Muted, fontSize = 13.sp, lineHeight = 18.sp)
+            Spacer(Modifier.height(10.dp))
+
+            AnchorCard {
+                Text("Research depth", color = OffWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Spacer(Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    for (option in ResearchMode.entries) {
+                        val selected = mode == option
+                        FilterChip(
+                            selected = selected,
+                            onClick = { mode = option },
+                            label = {
+                                Text(
+                                    when (option) {
+                                        ResearchMode.EXPANSION -> "Expansion · 5-pass"
+                                        ResearchMode.DEEP -> "Verify · 3-pass"
+                                        ResearchMode.TARGETED -> "Targeted · 1-pass"
+                                    },
+                                    fontSize = 12.sp
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Accent.copy(alpha = 0.22f),
+                                selectedLabelColor = Accent
+                            ),
+                            modifier = Modifier.testTag("research_mode_${option.storageKey}")
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(mode.description, color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
+
+                Spacer(Modifier.height(12.dp))
+                Text("Focus angle", color = OffWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Spacer(Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    for (option in ResearchFocus.entries) {
+                        FilterChip(
+                            selected = focus == option,
+                            onClick = { focus = option },
+                            label = { Text(option.label, fontSize = 12.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Accent.copy(alpha = 0.22f),
+                                selectedLabelColor = Accent
+                            ),
+                            modifier = Modifier.testTag("research_focus_${option.name.lowercase()}")
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(focus.directive, color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
+            }
+
             Spacer(Modifier.height(10.dp))
             OutlinedTextField(
                 value = scopeText,
                 onValueChange = { scopeText = it },
-                label = { Text("Scope (blank = whole book, e.g. W3, M5, APP-E)") },
-                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Scope (blank = whole book; comma-separate e.g. W3, M5)") },
+                supportingText = {
+                    Text("$matchedCount course nodes matched (+ connected neighbors & book outline)",
+                        color = Muted, fontSize = 11.sp)
+                },
+                modifier = Modifier.fillMaxWidth().testTag("research_scope_input"),
                 singleLine = true
             )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                for (preset in listOf("" to "Whole book", "W1" to "W1", "W2" to "W2", "W3" to "W3",
+                    "W4" to "W4", "W5" to "W5", "W6" to "W6", "M5" to "M5", "APP-E" to "APP-E")) {
+                    val isSelected = scopeText.trim().equals(preset.first, ignoreCase = true)
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = { scopeText = preset.first },
+                        label = { Text(preset.second, fontSize = 11.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = Accent.copy(alpha = 0.22f),
+                            selectedLabelColor = Accent
+                        ),
+                        modifier = Modifier.testTag("research_scope_${preset.first.ifBlank { "all" }.lowercase()}")
+                    )
+                }
+            }
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = question,
                 onValueChange = { question = it },
                 label = { Text("Research question") },
-                placeholder = { Text("e.g. Verify the layback lineage claims and dates in this scope") },
-                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text("e.g. Where can this scope expand with primary lineage, edge cases, and deeper drills?") },
+                modifier = Modifier.fillMaxWidth().testTag("research_question_input"),
                 minLines = 3
             )
             Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = deep, onCheckedChange = { deep = it })
-                Text("Deep (3 passes)", color = OffWhite, fontSize = 14.sp)
-            }
             Button(
-                onClick = { state.runResearch(scopeText, question, deep) },
+                onClick = { state.runResearch(scopeText, question, mode, focus) },
                 enabled = question.isNotBlank() && !state.busy,
-                modifier = Modifier.fillMaxWidth()
-            ) { Text(if (state.busy) "Researching…" else if (deep) "Run deep research" else "Run targeted research") }
+                modifier = Modifier.fillMaxWidth().testTag("run_research_button")
+            ) {
+                Text(
+                    if (state.busy && progress != null) "Running pass ${progress.pass}/${progress.totalPasses}…"
+                    else if (state.busy) "Working…"
+                    else when (mode) {
+                        ResearchMode.EXPANSION -> "Run 5-pass expansion research"
+                        ResearchMode.DEEP -> "Run 3-pass verification research"
+                        ResearchMode.TARGETED -> "Run targeted research"
+                    }
+                )
+            }
             if (!state.settings.hasApiKey()) {
                 Spacer(Modifier.height(6.dp))
-                Text("Needs your Gemini key — add it in Settings (gear icon).",
+                Text("Needs your Gemini key — add it in Settings (gear icon). Jobs queue if run without one.",
                     color = Muted, fontSize = 12.sp)
             }
-            Spacer(Modifier.height(6.dp))
+        }
+
+        if (progress != null) {
+            item {
+                AnchorCard {
+                    Text(
+                        "LIVE · PASS ${progress.pass} OF ${progress.totalPasses}",
+                        color = Accent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(progress.stage, color = OffWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { progress.pass.toFloat() / progress.totalPasses.coerceAtLeast(1) },
+                        color = Accent,
+                        trackColor = InkBlack,
+                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(50))
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "${progress.sourceCount} grounded sources · ${progress.queryCount} web searches",
+                        color = Muted,
+                        fontSize = 12.sp
+                    )
+                    if (progress.recentQueries.isNotEmpty()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text("Recent searches:", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        for (q in progress.recentQueries.takeLast(4)) {
+                            Text("• $q", color = Muted, fontSize = 11.sp, lineHeight = 15.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
             Text("Try:", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             for (example in listOf(
-                "Verify every historical claim, name, and date in this scope against primary sources",
-                "Find peer-reviewed evidence for or against the cognitive claims in this scope",
-                "Trace the lineage of the pocket/layback technique taught here — who, where, when",
-                "What do current sources say that contradicts this scope?"
+                "Map the highest-leverage expansions, missing sub-topics, and thin concepts in this scope",
+                "Trace primary hip-hop lineage, recordings, producers, and regional innovations to deepen this scope",
+                "Expand this scope with comparative case studies, ear-first failure modes, and progressive drills",
+                "Find peer-reviewed evidence, nuances, and counter-views on the cognitive/rhythm claims here",
+                "Find missing cross-book bridges and transfer opportunities connecting this scope to other chapters"
             )) {
                 TextButtonRow(example) { question = example }
             }
+            if (state.research.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text("Saved research briefs (${state.research.size})", color = OffWhite,
+                    fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            }
         }
+
         items(state.research, key = { it.id }) { brief ->
+            val briefMode = ResearchMode.fromKey(brief.depth)
+            val badgeColor = when (briefMode) {
+                ResearchMode.EXPANSION -> Accent
+                ResearchMode.DEEP -> MinorBlue
+                ResearchMode.TARGETED -> Muted
+            }
+            val wordCount = brief.brief.split(Regex("\\s+")).count { it.isNotBlank() }
+            val sourceLines = brief.sources.lines().filter { it.isNotBlank() }
+            val isExpanded = expandedId == brief.id
+
             AnchorCard {
-                Text("${brief.depth.uppercase()} · ${brief.scope}",
-                    color = Accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        Modifier.clip(RoundedCornerShape(50))
+                            .background(badgeColor.copy(alpha = 0.18f))
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            briefMode.badgeLabel,
+                            color = badgeColor,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    Text(brief.scope, color = Muted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                }
+                Spacer(Modifier.height(6.dp))
                 Text(brief.question, color = OffWhite, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 Text(
                     SimpleDateFormat("MMM d, h:mm a", Locale.US).format(Date(brief.createdAt)) +
-                        " · " + brief.sources.lines().count { it.isNotBlank() } + " sources",
+                        " · $wordCount words · ${sourceLines.size} sources",
                     color = Muted, fontSize = 12.sp)
                 Spacer(Modifier.height(6.dp))
-                if (expandedId == brief.id) {
+                if (isExpanded) {
                     Text(brief.brief, color = OffWhite, fontSize = 14.sp, lineHeight = 20.sp)
-                    if (brief.sources.isNotBlank()) {
-                        Spacer(Modifier.height(8.dp))
-                        Text("Sources", color = Accent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                        Text(brief.sources, color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
+                    if (sourceLines.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Text("Grounded Sources (${sourceLines.size})",
+                            color = Accent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Spacer(Modifier.height(4.dp))
+                        for ((idx, line) in sourceLines.withIndex()) {
+                            Text("${idx + 1}. $line", color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
+                        }
                     }
                 } else {
-                    Text(brief.brief.take(280) + "…", color = Muted, fontSize = 13.sp, lineHeight = 18.sp)
+                    Text(
+                        brief.brief.take(320).let { if (brief.brief.length > 320) "$it…" else it },
+                        color = Muted, fontSize = 13.sp, lineHeight = 18.sp
+                    )
                 }
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Spacer(Modifier.height(10.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     OutlinedButton(onClick = {
-                        expandedId = if (expandedId == brief.id) null else brief.id
-                    }) { Text(if (expandedId == brief.id) "Collapse" else "Read brief") }
+                        expandedId = if (isExpanded) null else brief.id
+                    }) { Text(if (isExpanded) "Collapse" else "Read brief") }
+                    OutlinedButton(onClick = { state.findingsFromResearch(brief) }) {
+                        Text("Send to Gaps")
+                    }
                     OutlinedButton(onClick = { state.proposalFromResearch(brief) }) {
                         Text("Send to Review")
                     }
+                    OutlinedButton(onClick = {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clipText = buildString {
+                            appendLine(brief.question)
+                            appendLine("Scope: ${brief.scope} · Mode: ${briefMode.badgeLabel}")
+                            appendLine()
+                            appendLine(brief.brief)
+                            if (sourceLines.isNotEmpty()) {
+                                appendLine()
+                                appendLine("Sources:")
+                                sourceLines.forEachIndexed { i, s -> appendLine("${i + 1}. $s") }
+                            }
+                        }
+                        clipboard.setPrimaryClip(ClipData.newPlainText("Anchor Research Brief", clipText))
+                        state.statusMessage = "Research brief copied."
+                    }) { Text("Copy") }
                     OutlinedButton(onClick = { state.deleteResearch(brief) }) {
                         Text("Delete")
                     }

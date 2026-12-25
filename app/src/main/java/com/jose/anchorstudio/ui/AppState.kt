@@ -19,9 +19,13 @@ import com.jose.anchorstudio.data.SecureSettings
 import com.jose.anchorstudio.data.VersionEntity
 import com.jose.anchorstudio.data.blocksToJson
 import com.jose.anchorstudio.domain.Assist
+import com.jose.anchorstudio.domain.DeepResearch
 import com.jose.anchorstudio.domain.ExportImport
 import com.jose.anchorstudio.domain.Json
 import com.jose.anchorstudio.domain.Lint
+import com.jose.anchorstudio.domain.ResearchFocus
+import com.jose.anchorstudio.domain.ResearchMode
+import com.jose.anchorstudio.domain.ResearchProgress
 import com.jose.anchorstudio.domain.asList
 import com.jose.anchorstudio.domain.asMap
 import com.jose.anchorstudio.domain.asString
@@ -52,6 +56,7 @@ class AppState(context: Context, private val scope: CoroutineScope) {
     var editions by mutableStateOf<List<EditionEntity>>(emptyList())
     var jobs by mutableStateOf<List<AiJobEntity>>(emptyList())
     var research by mutableStateOf<List<ResearchEntity>>(emptyList())
+    var researchProgress by mutableStateOf<ResearchProgress?>(null)
     var selectedNodeId by mutableStateOf<String?>(null)
     var statusMessage by mutableStateOf("")
     var busy by mutableStateOf(false)
@@ -497,80 +502,87 @@ $listing"""
             "Contents and index render from node titles and glossary terms at export."
     }
 
-    // ---------- Targeted deep research --------------------------------------
-    // Scope-targeted, search-grounded research against the course graph.
-    // Targeted = one grounded pass. Deep = survey, adversarial verify, synthesis.
+    // ---------- Deeper research for expansion & depth -----------------------
+    // Graph-aware, search-grounded research with 3 modes:
+    // Expansion & Depth (5 passes), Deep Verify (3 passes), Targeted (1 pass).
 
-    fun runResearch(scopeText: String, question: String, deep: Boolean) = launchBusy {
+    fun runResearch(
+        scopeText: String,
+        question: String,
+        mode: ResearchMode = ResearchMode.EXPANSION,
+        focus: ResearchFocus = ResearchFocus.ALL
+    ) = launchBusy {
         if (!settings.hasApiKey()) {
+            repo.dao.insertJob(
+                AiJobEntity(
+                    id = UUID.randomUUID().toString(),
+                    kind = "research-${mode.storageKey}",
+                    payload = scopeText.trim().ifBlank { "whole book" },
+                    status = "queued",
+                    detail = "Waiting for a Gemini API key in Settings."
+                )
+            )
+            refresh()
             statusMessage = "Research needs your Gemini key (Settings, gear icon)."
             return@launchBusy
         }
-        val scopeNodes = nodes.filter { n ->
-            scopeText.isBlank() || n.id.startsWith(scopeText.trim(), ignoreCase = true)
-        }.take(40)
-        val courseContext = scopeNodes.joinToString("\n\n") { n ->
-            "[${n.id}] ${n.title}\n" + n.plainText.take(900)
-        }.take(24000)
-        val system = GeminiClient.SYSTEM_CONTRACT + """
-
-RESEARCH MODE (exception to course-only rule): you may use web search.
-- Target only the scoped course material and the author's question. No general essays.
-- Prefer primary sources: original recordings, interviews, liner notes, peer-reviewed work, artist/producer statements.
-- Every external claim needs a source. Flag anything you could not verify.
-- End with: WHAT TO CHANGE — concrete edits per node ID, or "no change warranted".
-- Hip-hop lineage and credit are mandatory, with names and dates."""
-        val basePrompt = """SCOPE: ${scopeText.ifBlank { "whole book" }}
-QUESTION: $question
-
-COURSE MATERIAL IN SCOPE:
-$courseContext"""
-        val allSources = LinkedHashMap<String, String>()
-        suspend fun pass(prompt: String): String? {
-            val (result, sources) = gemini.generateGrounded(system, prompt)
-            sources.forEach { (title, uri) -> allSources[uri] = title }
-            return when (result) {
-                is GeminiClient.Result.Ok -> result.text
-                is GeminiClient.Result.Error -> { statusMessage = result.message; null }
-                GeminiClient.Result.NoKey -> { statusMessage = "No Gemini key set."; null }
+        val scopeLabel = scopeText.trim().ifBlank { "whole book" }
+        try {
+            val outcome = DeepResearch.run(
+                gemini = gemini,
+                nodes = nodes,
+                relationships = relationships,
+                scopeText = scopeText,
+                question = question.trim(),
+                mode = mode,
+                focus = focus,
+                onProgress = { progress ->
+                    researchProgress = progress
+                }
+            )
+            when (outcome) {
+                is DeepResearch.Outcome.NoKey -> {
+                    statusMessage = "No Gemini key set."
+                }
+                is DeepResearch.Outcome.Error -> {
+                    repo.dao.insertJob(
+                        AiJobEntity(
+                            id = UUID.randomUUID().toString(),
+                            kind = "research-${mode.storageKey}",
+                            payload = scopeLabel,
+                            status = "failed",
+                            detail = outcome.message.take(240)
+                        )
+                    )
+                    refresh()
+                    statusMessage = outcome.message
+                }
+                is DeepResearch.Outcome.Ok -> {
+                    val entity = ResearchEntity(
+                        id = UUID.randomUUID().toString(),
+                        scope = scopeLabel,
+                        question = question.trim(),
+                        depth = mode.storageKey,
+                        brief = outcome.brief,
+                        sources = outcome.sourcesText
+                    )
+                    repo.dao.insertResearch(entity)
+                    repo.dao.insertJob(
+                        AiJobEntity(
+                            id = UUID.randomUUID().toString(),
+                            kind = "research-${mode.storageKey}",
+                            payload = scopeLabel,
+                            status = "done",
+                            detail = "${mode.passes} passes · ${outcome.sourceCount} sources · ${outcome.queryCount} web searches (${focus.label})."
+                        )
+                    )
+                    refresh()
+                    statusMessage = "${mode.label} brief saved (${outcome.sourceCount} sources, ${outcome.queryCount} searches)."
+                }
             }
+        } finally {
+            researchProgress = null
         }
-        val brief: String
-        if (!deep) {
-            brief = pass(basePrompt + """
-
-Write a targeted research brief: findings, evidence with sources, contradictions with the course text, WHAT TO CHANGE.""") ?: return@launchBusy
-        } else {
-            statusMessage = "Deep research pass 1/3: survey…"
-            val survey = pass(basePrompt + """
-
-PASS 1 — SURVEY. Map the strongest sources on this question: primary sources first, key claims, dates, lineage.""") ?: return@launchBusy
-            statusMessage = "Deep research pass 2/3: adversarial verify…"
-            val verify = pass(basePrompt + """
-
-PASS 2 — ADVERSARIAL VERIFY. Attack these survey claims: find contradictions, weak sourcing, wrong dates/credit, and anything the course text gets wrong.
-SURVEY:
-${survey.take(12000)}""") ?: return@launchBusy
-            statusMessage = "Deep research pass 3/3: synthesis…"
-            brief = pass(basePrompt + """
-
-PASS 3 — SYNTHESIS. Final brief only: verified findings with sources, unresolved disputes, and WHAT TO CHANGE per node ID.
-SURVEY:
-${survey.take(9000)}
-VERIFY:
-${verify.take(9000)}""") ?: return@launchBusy
-        }
-        val entity = ResearchEntity(
-            id = UUID.randomUUID().toString(),
-            scope = scopeText.ifBlank { "whole book" },
-            question = question,
-            depth = if (deep) "deep" else "targeted",
-            brief = brief,
-            sources = allSources.entries.joinToString("\n") { "${it.value} — ${it.key}" }
-        )
-        repo.dao.insertResearch(entity)
-        refresh()
-        statusMessage = "Research brief saved (${allSources.size} sources)."
     }
 
     fun deleteResearch(brief: ResearchEntity) = launchBusy {
@@ -580,27 +592,50 @@ ${verify.take(9000)}""") ?: return@launchBusy
     }
 
     fun proposalFromResearch(brief: ResearchEntity) = launchBusy {
-        val target = nodes.firstOrNull {
-            brief.scope != "whole book" && it.id.startsWith(brief.scope.trim(), ignoreCase = true)
-        } ?: selectedNodeId?.let { byId[it] } ?: nodes.firstOrNull()
+        val targetId = DeepResearch.extractPrimaryNodeId(
+            briefText = brief.brief,
+            scope = brief.scope,
+            nodes = nodes,
+            fallbackId = selectedNodeId
+        )
+        val target = targetId?.let { byId[it] }
         if (target == null) {
             statusMessage = "No target node for this brief."
             return@launchBusy
         }
+        val mode = ResearchMode.fromKey(brief.depth)
         repo.dao.insertProposal(ProposalEntity(
             id = UUID.randomUUID().toString(),
             nodeId = target.id, findingId = "",
-            title = "Research: ${brief.question.take(70)}",
+            title = "Research (${mode.storageKey}): ${brief.question.take(62)}",
             beforeText = target.plainText.take(1200),
             afterText = brief.brief,
-            rationale = "Targeted ${brief.depth} research brief, scope ${brief.scope}. Sources:\n${brief.sources}",
+            rationale = "${mode.label}, scope ${brief.scope}. Sources:\n${brief.sources}",
             citations = target.id,
             confidence = "research brief — author edits before accepting",
-            provenance = "gemini research",
+            provenance = "gemini research (${mode.storageKey})",
             status = "pending"))
         refresh()
         tab = Tab.REVIEW
         statusMessage = "Brief sent to Review against ${target.id}."
+    }
+
+    fun findingsFromResearch(brief: ResearchEntity) = launchBusy {
+        val extracted = DeepResearch.extractFindings(
+            briefText = brief.brief,
+            scope = brief.scope,
+            nodes = nodes,
+            sourcesText = brief.sources,
+            fallbackId = selectedNodeId
+        )
+        if (extracted.isEmpty()) {
+            statusMessage = "No structured [NODE_ID] items found under WHAT TO CHANGE. Use Send to Review instead."
+            return@launchBusy
+        }
+        repo.dao.insertFindings(extracted)
+        refresh()
+        tab = Tab.GAPS
+        statusMessage = "Added ${extracted.size} expansion/depth items to the Gap Inbox."
     }
 
 }
